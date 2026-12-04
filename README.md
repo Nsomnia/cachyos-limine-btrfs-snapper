@@ -101,7 +101,7 @@ system. Its script is copied into the target by the `pacstrap` module's
 | `modules/mount.conf` | 12 Btrfs subvolumes, `compress=zstd:9` default, `noatime`, `@swap` reserved |
 | `modules/netinstall.conf` | package groups load **only** from the local file (the remote GitHub copy would replace the edit) |
 | `modules/netinstall.yaml` | new selected group: gamemode, mangohud, duperemove, compsize, nvtop, lm_sensors, zstd |
-| `modules/pacstrap.conf` | adds `scx-scheds`, `btrfsmaintenance`, `zstd`; copies `cachy-tune` into the target |
+| `modules/pacstrap.conf` | adds `scx-scheds`, `btrfsmaintenance`, `kernel-modules-hook`, `zstd`; copies `cachy-tune` into the target |
 | `settings.conf` | adds the `shellprocess@cachy_tune` job after bootloader post-setup |
 | `modules/shellprocess_cachy_tune.conf` | new job definition |
 | `scripts/cachy-tune` | the in-target tuning script (log: `/var/log/cachy-tune.log`) |

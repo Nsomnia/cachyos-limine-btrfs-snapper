@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
 import sys
 
@@ -80,7 +79,12 @@ PACKAGES_TUNING_GROUP = {
     ],
 }
 
-PACSTRAP_EXTRA_PACKAGES = ["scx-scheds", "btrfsmaintenance", "zstd"]
+PACSTRAP_EXTRA_PACKAGES = [
+    "scx-scheds",
+    "btrfsmaintenance",
+    "kernel-modules-hook",  # keeps the running kernel usable if an update is interrupted
+    "zstd",
+]
 PACSTRAP_EXTRA_FILES = ["/etc/calamares/scripts/cachy-tune"]
 
 SHELLPROCESS_CONF = """\
