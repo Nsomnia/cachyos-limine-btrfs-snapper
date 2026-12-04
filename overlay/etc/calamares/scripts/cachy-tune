@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+#
+# cachy-tune -- post-install tuning for CachyOS on Btrfs + Limine + Snapper.
+#
+# Runs inside the freshly installed target system (Calamares chroot) as root,
+# after bootloader-post-setup and before the permanent installation snapshot.
+# Log: /var/log/cachy-tune.log
+#
+# Everything here is idempotent and individually guarded; a failure in one step
+# is logged and never prevents the system from booting. The Calamares job that
+# calls this script uses a leading '-' on cleanup only, so a non-zero exit here
+# would surface as an installer warning (not a rollback).
+#
+# Usage: cachy-tune <username>
+set -uo pipefail
+
+TARGET_USER="${1:-}"
+LOG="/var/log/cachy-tune.log"
+: > "$LOG" 2>/dev/null || true
+
+log()  { printf '[cachy-tune] %s\n' "$*" | tee -a "$LOG"; }
+warn() { printf '[cachy-tune] WARNING: %s\n' "$*" | tee -a "$LOG" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+pkg()  { pacman -Qq "$1" >/dev/null 2>&1; }
+run()  { "$@" >>"$LOG" 2>&1; }
+
+# set_conf <file> <KEY> <value>
+# Replaces the first active-or-commented KEY= line in place, or appends the key.
+# In-place replacement (rather than appending duplicates) matters because
+# limine-snapper-sync is a compiled binary whose duplicate-key behaviour is not
+# guaranteed.
+set_conf() {
+    local file="$1" key="$2" value="$3"
+    if [[ ! -f $file ]]; then
+        mkdir -p "$(dirname "$file")" 2>/dev/null
+        : >"$file" 2>/dev/null || { warn "cannot create $file"; return 0; }
+    fi
+    python3 - "$file" "$key" "$value" <<'PY'
+import re
+import sys
+path, key, value = sys.argv[1:4]
+text = open(path, encoding="utf-8").read().splitlines()
+pattern = re.compile(r"^\s*#?\s*" + re.escape(key) + r"\s*=")
+out, done = [], False
+for line in text:
+    if not done and pattern.match(line):
+        out.append(f"{key}={value}")
+        done = True
+    else:
+        out.append(line)
+if not done:
+    out.append(f"{key}={value}")
+open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
+PY
+}
+
+# Replace KEY="value" in a snapper config (simple INI, always quoted values).
+snapper_set() {
+    local key="$1" value="$2"
+    local file=/etc/snapper/configs/root
+    [[ -f $file ]] || return 0
+    sed -i -E "s|^[[:space:]]*${key}=.*|${key}=\"${value}\"|" "$file"
+}
+
+enable_unit() {
+    local unit="$1"
+    if [[ -e /usr/lib/systemd/system/$unit || -e /etc/systemd/system/$unit ]]; then
+        if run systemctl enable "$unit"; then
+            log "enabled $unit"
+        else
+            warn "could not enable $unit"
+        fi
+    else
+        log "skip $unit (not installed)"
+    fi
+}
+
+log "starting (user=${TARGET_USER:-<none>})"
+
+# ---------------------------------------------------------------------------
+# 1. Snapper: rolling snapshots + room for pacman pre/post snapshots
+# ---------------------------------------------------------------------------
+if pkg snapper; then
+    if [[ ! -f /etc/snapper/configs/root ]]; then
+        log "no snapper root config; creating one"
+        if [[ -f /etc/snapper/config-templates/cachyos-root ]]; then
+            run snapper --no-dbus -c root create-config --template cachyos-root /
+        else
+            run snapper --no-dbus -c root create-config /
+        fi
+    fi
+    if [[ -f /etc/snapper/configs/root ]]; then
+        snapper_set TIMELINE_CREATE yes
+        snapper_set TIMELINE_CLEANUP yes
+        snapper_set TIMELINE_LIMIT_HOURLY 6
+        snapper_set TIMELINE_LIMIT_DAILY 7
+        snapper_set TIMELINE_LIMIT_WEEKLY 4
+        snapper_set TIMELINE_LIMIT_MONTHLY 0
+        snapper_set TIMELINE_LIMIT_YEARLY 0
+        snapper_set NUMBER_LIMIT 5-30
+        snapper_set NUMBER_LIMIT_IMPORTANT 6-20
+        snapper_set EMPTY_PRE_POST_CLEANUP yes
+        if [[ -n $TARGET_USER ]]; then
+            snapper_set ALLOW_USERS "$TARGET_USER"
+            snapper_set SYNC_ACL yes
+        fi
+        log "snapper root config tuned (hourly/daily/weekly timeline, pacman pre/post kept)"
+    else
+        warn "snapper config could not be created; snapshots unavailable"
+    fi
+    enable_unit snapper-timeline.timer
+    enable_unit snapper-cleanup.timer
+else
+    warn "snapper is not installed; skipping snapshot configuration"
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Limine snapshot integration
+# ---------------------------------------------------------------------------
+if pkg limine && pkg limine-snapper-sync; then
+    set_conf /etc/limine-snapper-sync.conf TARGET_OS_NAME '"CachyOS"'
+    set_conf /etc/limine-snapper-sync.conf ESP_PATH '"/boot"'
+    set_conf /etc/limine-snapper-sync.conf SNAPPER_CONFIG_NAME '"root"'
+    set_conf /etc/limine-snapper-sync.conf ROOT_SUBVOLUME_PATH '"/@"'
+    set_conf /etc/limine-snapper-sync.conf ROOT_SNAPSHOTS_PATH '"/@/.snapshots"'
+    set_conf /etc/limine-snapper-sync.conf RESTORE_METHOD replace
+    set_conf /etc/limine-snapper-sync.conf LIMIT_USAGE_PERCENT 80
+    set_conf /etc/limine-snapper-sync.conf ENABLE_NOTIFICATION yes
+    enable_unit limine-snapper-sync.service
+    log "limine-snapper-sync configured (ESP /boot, restore method replace)"
+else
+    warn "limine-snapper-sync not installed; snapshot boot entries unavailable"
+fi
+
+# Limine: keep Limine as the UEFI fallback loader so a Windows/firmware update
+# that wipes NVRAM entries cannot make the machine unbootable.
+if pkg limine; then
+    set_conf /etc/default/limine ENABLE_LIMINE_FALLBACK '"yes"'
+    set_conf /etc/default/limine UEFI_BOOT_ORDER first
+fi
+
+# ---------------------------------------------------------------------------
+# 3. sched_ext: scx_lavd with autopower (follows power-profiles-daemon)
+# ---------------------------------------------------------------------------
+# Environment= in a drop-in takes precedence over EnvironmentFile=/etc/default/scx
+# and survives scx-scheds upgrades (that file is package-owned).
+mkdir -p /etc/systemd/system/scx.service.d
+if [[ -x /usr/bin/scx_lavd ]]; then
+    cat >/etc/systemd/system/scx.service.d/10-cachy-tune.conf <<'EOF'
+[Service]
+Environment=SCX_SCHEDULER=scx_lavd
+Environment=SCX_FLAGS=--autopower
+EOF
+    enable_unit scx.service
+    log "sched_ext: scx_lavd --autopower"
+elif [[ -x /usr/bin/scx_bpfland ]]; then
+    cat >/etc/systemd/system/scx.service.d/10-cachy-tune.conf <<'EOF'
+[Service]
+Environment=SCX_SCHEDULER=scx_bpfland
+EOF
+    enable_unit scx.service
+    log "sched_ext: scx_bpfland (fallback)"
+else
+    warn "no sched_ext scheduler installed; kernel EEVDF stays in use"
+fi
+
+# ananicy-cpp is pulled in and enabled by cachyos-settings; make sure it is on.
+pkg ananicy-cpp && enable_unit ananicy-cpp.service
+
+# ---------------------------------------------------------------------------
+# 4. Btrfs maintenance: periodic scrub (fstrim.timer handles TRIM)
+# ---------------------------------------------------------------------------
+if pkg btrfsmaintenance; then
+    enable_unit btrfs-scrub.timer
+fi
+enable_unit fstrim.timer
+enable_unit plocate-updatedb.timer
+enable_unit fwupd-refresh.timer
+
+# ---------------------------------------------------------------------------
+# 5. NVIDIA (RTX 5060 laptop GPU, installed by chwd) -- suspend/VRAM handling
+# ---------------------------------------------------------------------------
+if pkg nvidia-utils; then
+    mkdir -p /etc/modprobe.d
+    cat >/etc/modprobe.d/99-cachy-tune-nvidia.conf <<'EOF'
+# CachyOS tuned: early KMS/fbdev and VRAM preservation across suspend.
+# Temporary files go to /var/tmp (btrfs) because /tmp is tmpfs on this install.
+options nvidia_drm modeset=1 fbdev=1
+options nvidia NVreg_PreserveVideoMemoryAllocations=1
+options nvidia NVreg_TemporaryFilePath=/var/tmp
+EOF
+    enable_unit nvidia-powerd.service
+    enable_unit nvidia-suspend.service
+    enable_unit nvidia-resume.service
+    enable_unit nvidia-hibernate.service
+    log "nvidia: modeset/fbdev, VRAM preserved across suspend, nvidia-powerd on"
+else
+    log "nvidia-utils not installed; skipping NVIDIA tuning"
+fi
+
+# ---------------------------------------------------------------------------
+# 6. Network / kernel sysctls: BBR + fq, TCP fast open
+# ---------------------------------------------------------------------------
+mkdir -p /etc/modules-load.d
+cat >/etc/modules-load.d/cachy-tune.conf <<'EOF'
+# Loaded before systemd-sysctl applies the BBR/fq settings below.
+tcp_bbr
+sch_fq
+EOF
+
+cat >/etc/sysctl.d/99-cachy-tune.conf <<'EOF'
+# CachyOS tuned: BBR congestion control with fq qdisc.
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_fastopen = 3
+EOF
+log "sysctl: BBR + fq configured"
+
+# ---------------------------------------------------------------------------
+# 7. initramfs: stronger zstd (ESP space is needed for Limine snapshot kernels)
+# ---------------------------------------------------------------------------
+mkdir -p /etc/mkinitcpio.conf.d
+cat >/etc/mkinitcpio.conf.d/20-cachy-tune.conf <<'EOF'
+# Smaller initramfs -> more kernel versions/snapshots fit on the FAT32 ESP.
+# -9 decompresses at roughly the same speed as lower levels; only build time grows.
+COMPRESSION="zstd"
+COMPRESSION_OPTIONS=(-9 -T0)
+EOF
+log "mkinitcpio: zstd -9 -T0"
+
+# ---------------------------------------------------------------------------
+# 8. fstab: per-subvolume compression policy
+#    root/home/system data zstd:9, logs zstd:3, caches/containers zstd:1,
+#    VM images nodatacow (CoW causes severe fragmentation for disk images).
+# ---------------------------------------------------------------------------
+python3 - <<'PY' >>"$LOG" 2>&1
+levels = {
+    "@": "zstd:9",
+    "@home": "zstd:9",
+    "@root": "zstd:9",
+    "@srv": "zstd:9",
+    "@opt": "zstd:9",
+    "@log": "zstd:3",
+    "@cache": "zstd:1",
+    "@tmp": "zstd:1",
+    "@docker": "zstd:1",
+    "@containers": "zstd:1",
+    "@flatpak": "zstd:1",
+    "@libvirt": "zstd:1",
+}
+try:
+    with open("/etc/fstab", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+except OSError:
+    raise SystemExit(0)
+
+out = []
+changed = 0
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        out.append(line)
+        continue
+    fields = stripped.split()
+    if len(fields) < 4:
+        out.append(line)
+        continue
+    options = [o for o in fields[3].split(",") if o]
+    subvol = next((o.split("=", 1)[1] for o in options if o.startswith("subvol=")), None)
+    if subvol is None:
+        out.append(line)
+        continue
+    key = subvol.lstrip("/")
+    options = [o for o in options if not o.startswith("compress=") and o not in ("autodefrag", "nodatacow")]
+    if key in levels:
+        if key == "@libvirt":
+            options.append("nodatacow")
+        elif levels[key]:
+            options.append("compress=" + levels[key])
+        if "noatime" not in options and "relatime" not in options:
+            options.append("noatime")
+        fields[3] = ",".join(options)
+        out.append("\t".join(fields))
+        changed += 1
+    else:
+        out.append(line)
+
+if changed:
+    with open("/etc/fstab", "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out) + "\n")
+print(f"fstab: adjusted compression on {changed} subvolume(s)")
+PY
+
+# ---------------------------------------------------------------------------
+# 9. Regenerate initramfs and Limine entries with the final configuration
+# ---------------------------------------------------------------------------
+if have mkinitcpio; then
+    log "rebuilding initramfs for all kernels (this can take a few minutes)"
+    if ! run /usr/bin/mkinitcpio -P; then
+        warn "mkinitcpio -P failed; Limine will still regenerate on next boot"
+    fi
+fi
+if have limine-update; then
+    if ! run /usr/bin/limine-update; then
+        warn "limine-update failed; run 'sudo limine-update' after first boot"
+    fi
+    log "limine entries refreshed"
+fi
+
+# ---------------------------------------------------------------------------
+# 10. Summary
+# ---------------------------------------------------------------------------
+{
+    echo "----- cachy-tune summary -----"
+    echo "subvolumes:"
+    findmnt -no TARGET,SOURCE,FSTYPE,OPTIONS 2>/dev/null | grep -E 'subvol|btrfs' || true
+    echo "snapper:"
+    snapper --no-dbus -c root list 2>/dev/null | head -5 || true
+    echo "timers/services:"
+    for unit in snapper-timeline.timer snapper-cleanup.timer limine-snapper-sync.service \
+                scx.service btrfs-scrub.timer fstrim.timer; do
+        printf '  %-32s %s\n' "$unit" "$(systemctl is-enabled "$unit" 2>/dev/null || echo n/a)"
+    done
+} >>"$LOG" 2>&1
+
+log "done"
+exit 0
